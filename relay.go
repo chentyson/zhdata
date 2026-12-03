@@ -1,3 +1,5 @@
+//go:build !mobile
+
 package zhdata
 
 // Byte-level pass-through relay backend (v0.15.2).
@@ -300,7 +302,7 @@ func (a *serverApp) handleRelay(c net.Conn, head []byte, uuid, version string, s
 		c.Close()
 		return
 	}
-	tuneTCP(uc)
+	tuneTCP(uc, DefaultSocketBuffer)
 	p := &relayPipe{
 		app:       a,
 		uuid:      uuid,

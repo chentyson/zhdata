@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +30,12 @@ type clientConfig struct {
 	slotbase int    // v0.11.20: first slot index (pure addressing; run a second client instance beside the first without server-side takeover conflicts)
 	dlconns  int    // v0.11.13 split pools: last N sessions carry ONLY downloads (home/owner), first conns-N carry ONLY upload lanes; 0 = shared (v0.11.12)
 	verbose  bool
+
+	// Mobile/embedder knobs (see ClientOptions / ClientConfig). All zero for
+	// the desktop CLI, which keeps the historical behaviour exactly.
+	sockbuf        int                                      // per-direction SO_RCVBUF/SO_SNDBUF per session; <=0 = DefaultSocketBuffer (16 MB)
+	idleRecycleSec int                                      // idle-session re-dial age; 0 = the 25s/10s desktop defaults, <0 = never recycle (mobile: no per-flow ISP shaper to defend against)
+	resolver       func(ctx context.Context, host string) ([]string, error) // override how the *tunnel server* hostname is resolved; nil = the built-in multi-resolver fallback
 }
 
 // clientApp keeps cfg.conns parallel zhdata sessions (slots 0..conns-1) to
@@ -70,6 +75,20 @@ type clientApp struct {
 	dnsMu  sync.Mutex          // server-target resolver cache (not app.mu: resolvers can be slow)
 	dns    map[string]dnsEntry // host:port or host -> cached resolved IPs
 	dnsLog map[string]string   // target -> last IP set logged, to avoid 32 duplicate info lines
+
+	// Observability + power management (see client_stats.go). The desktop core
+	// never read any of this: its only telemetry was the admin API on the
+	// SERVER side (GET /v1/stats), so an app embedding the client had no way to
+	// show "N of 16 tunnels are up" or how many bytes it burned.
+	bytesUp         atomic.Int64 // tunnel payload bytes sent (excludes 5B frame headers, 4B seq)
+	bytesDown       atomic.Int64 // tunnel payload bytes delivered to app streams
+	retransFrames   atomic.Int64 // frames re-sent on another lane (lane loss / reorder holes)
+	sessEstablished atomic.Int64 // sessions established since start (lifetime, not the live count)
+	lastLossNano    atomic.Int64 // unixnano of the most recent session death
+	lastLossCause   atomic.Value // string cause of that death
+	dialNoted       atomic.Bool  // a dial-failure streak is already surfaced (dedupe per streak)
+	sessEvents      atomic.Pointer[func(SessionEvent)]
+	suspended       atomic.Bool // background: hold all tunnels closed, redial on Resume
 }
 
 // cConn is one tunnel session slot and its stream bookkeeping.
@@ -628,6 +647,36 @@ func (a *clientApp) lookupHostClient(host string) ([]string, error) {
 		return e.ips, nil
 	}
 
+	// Embedder override (mobile). The built-in fallback below dials plaintext
+	// UDP :53 to 8.8.8.8 / 1.1.1.1 / 223.5.5.5 with PreferGo:true, which on a
+	// phone is wrong three ways: inside its own protected tunnel those queries
+	// are either looped back into the TUN or dropped by the app blocklist, and
+	// raw UDP :53 bypasses Android Private DNS (DoT) and the iOS NEProvider
+	// resolver, and has no IPv6 path on a v6-only cell. Pass a resolver that
+	// uses the platform stub resolver instead.
+	if a.cfg.resolver != nil {
+		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer rcancel()
+		ips, rerr := a.cfg.resolver(rctx, host)
+		if rerr != nil {
+			return nil, fmt.Errorf("resolve %s via embedder resolver: %w", host, rerr)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("resolve %s via embedder resolver: no addresses", host)
+		}
+		a.dnsMu.Lock()
+		if len(a.dns) > 4096 {
+			for k, old := range a.dns {
+				if old.expA < now {
+					delete(a.dns, k)
+				}
+			}
+		}
+		a.dns[host] = dnsEntry{ips: ips, expA: now + int64(5*time.Minute)}
+		a.dnsMu.Unlock()
+		return ips, nil
+	}
+
 	var lastErr error
 	collect := func(rs string, useDefault bool, to time.Duration) ([]string, error) {
 		r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, proto, addr string) (net.Conn, error) {
@@ -721,7 +770,7 @@ func (cn *cConn) dialSession() (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	tuneTCP(c)
+	tuneTCP(c, a.cfg.sockbuf)
 	c.SetDeadline(deadline(handshakeTimeout))
 	salt := randBytes(16)
 	tx := newCTR(a.cfg.uuid, salt)
@@ -773,9 +822,19 @@ func (cn *cConn) sessionLoop() {
 			return
 		default:
 		}
+		// Held for background (mobile): Pause() closed every tunnel and set the
+		// flag. Do NOT redial — a background reconnect loop is exactly the radio
+		// wake-up a phone punishes. Resume() clears it and we proceed here.
+		if a.suspended.Load() {
+			if !sleepSelect(a.stopCh, 500*time.Millisecond) {
+				return
+			}
+			continue
+		}
 		sess, err := cn.dialSession()
 		if err != nil {
 			logWarn("client", "slot %d dial/auth failed: %v (check server address, DNS, port, firewall, UUID; retry in %v)", cn.idx, err, backoff)
+			a.noteDialFailure(int(cn.idx), err)
 			if !sleepSelect(a.stopCh, backoff) {
 				return
 			}
@@ -840,6 +899,7 @@ func (cn *cConn) sessionLoop() {
 		} else {
 			estab("client", "session established slot=%d (gen=%d, reopen streams=%d)", cn.idx, gen, nstreams)
 		}
+		a.noteSessionUp(int(cn.idx), uint64(gen))
 		estStart := time.Now()
 		cn.lastAct.Store(estStart.UnixNano())
 		err = sess.run(func(f *Frame) {
@@ -876,6 +936,7 @@ func (cn *cConn) sessionLoop() {
 			// shutting down: the close was ours, nothing to report or retry
 			return
 		}
+		a.noteSessionDown(int(cn.idx), err)
 		switch {
 		case errors.Is(err, errGoaway):
 			// another connection holds this (uuid,slot). If our session died
@@ -947,6 +1008,7 @@ func (cn *cConn) dispatch(gen uint64, f *Frame) {
 			}
 			return
 		}
+		a.bytesDown.Add(int64(len(f.Payload)))
 		select {
 		case s.rq <- f.Payload:
 		case <-s.done:
@@ -1251,6 +1313,7 @@ func (s *cStream) sendFrame(seq uint32, payload []byte) bool {
 		s.app.mu.Unlock()
 
 		if cn.sess.trySendData(Frame{Typ: tData, SID: s.sid, Payload: payload}) {
+			s.app.bytesUp.Add(n)
 			return true
 		}
 		// Lane queue is full (slow lane): give the slot back and pick another.
@@ -1278,6 +1341,14 @@ func (a *clientApp) stallSweepLoop() {
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
 	for {
+		if a.suspended.Load() {
+			// Held for background (mobile): every tunnel is closed, there is
+			// nothing to sweep, so stop waking this goroutine 5x/second.
+			if !sleepSelect(a.stopCh, 2*time.Second) {
+				return
+			}
+			continue
+		}
 		select {
 		case <-a.stopCh:
 			return
@@ -1402,6 +1473,15 @@ func (a *clientApp) pickRecycleVictimLocked(now time.Time, idleTO func(cn *cConn
 // maintenance: it is reported as one aggregated debug summary per minute, plus
 // one line per sweep only when it sacrifices a live app stream.
 func (a *clientApp) sessionRecycleLoop() {
+	// Mobile embedders set idle_recycle_sec = -1: the whole sweep exists to
+	// re-defeat a fixed-line ISP's per-flow shaping decay, which a cell network
+	// does not impose, and on a phone the 5s tick plus one re-dial every sweep
+	// is radio wake-ups and signalling for nothing. With recycling off this
+	// goroutine parks until Close — no tickers, no wake-ups.
+	if a.cfg.idleRecycleSec < 0 {
+		<-a.stopCh
+		return
+	}
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
 	summary := time.NewTicker(recycleSummaryEvery)
@@ -1411,7 +1491,14 @@ func (a *clientApp) sessionRecycleLoop() {
 	// speedtest-style gaps (10-25s) left the whole upload pool on decayed
 	// buckets while raw baselines dialed fresh flows (deep-valley raw x4
 	// 13.1M vs tunnel 2.1M, streams 26s vs raw 8s). Downloads keep 25s.
+	//
+	// idle_recycle_sec > 0 overrides BOTH pools with one explicit age (an
+	// embedder stretching the re-dial rate wants one number, not a ratio);
+	// 0 keeps the desktop pair.
 	idleTO := func(cn *cConn) time.Duration {
+		if a.cfg.idleRecycleSec > 0 {
+			return time.Duration(a.cfg.idleRecycleSec) * time.Second
+		}
 		if a.split && !a.dlPool(cn) {
 			return 10 * time.Second
 		}
@@ -1601,7 +1688,7 @@ func (s *cStream) checkStalls() {
 	if redoFin {
 		s.sendFin(fv)
 	}
-	if len(frames) > 0 && os.Getenv("ZHD_DEBUG2") != "" {
+	if len(frames) > 0 && debugOn(DebugFlow) {
 		logDbg("client", "retransmit sid=%d frames=%d lanes=%d total=%d",
 			s.sid, len(frames), len(s.conns), s.resendCount.Load())
 	}
@@ -1697,6 +1784,10 @@ func (s *cStream) resendFrame(fr *sentFrame) {
 	s.app.mu.Unlock()
 	if best.sess.trySendData(Frame{Typ: tData, SID: s.sid, Payload: fr.payload}) {
 		s.resendCount.Add(1)
+		// NOT added to bytesUp: those payload bytes were already counted when
+		// the frame first went out. Retransmits are reported separately so an
+		// embedder can see how much extra the line cost them.
+		s.app.retransFrames.Add(1)
 		return
 	}
 	s.app.mu.Lock()
@@ -2258,7 +2349,7 @@ func (s *cStream) pumpUpBuckets(raw []byte, hdrEnd int, cl uint64) {
 			b := make([]byte, maxPayload)
 			n, err := s.local.Read(b)
 			data = append(data, b[:n]...)
-			if os.Getenv("ZHD_BUCKET") != "" {
+			if debugOn(DebugBucket) {
 				a.logf("BUCKET read sid=%d off=%d got=%d have=%d err=%v", s.sid, off, n, len(data), err)
 			}
 			if err != nil {
@@ -2404,7 +2495,7 @@ func (s *cStream) pumpUp() {
 	var sent int64
 	var frames int64
 	var seq uint32 // next sequence number (1-based)
-	dbgOn := os.Getenv("ZHD_DEBUG2") != ""
+	dbgOn := debugOn(DebugFlow)
 	t0 := time.Now()
 	dbgLast := time.Now()
 	// zhv5 bucket upload: if this is a POST/PUT/PATCH with a sizable

@@ -105,13 +105,26 @@ func newSession(name string, c net.Conn, tx, rx cipherStream) *session {
 	}
 }
 
+// DefaultSocketBuffer is the desktop socket-buffer request: enough for a
+// many-MB bandwidth-delay product on high-RTT lossy lines.
+const DefaultSocketBuffer = 16 << 20
+
 // tuneTCP enlarges kernel socket buffers so a single session can keep a
 // bandwidth-delay product of many MB in flight on high-RTT lossy paths
 // (100Mbps x 170ms ~ 2MB BDP; auto-tuning caps lower on several platforms).
-func tuneTCP(c net.Conn) {
+//
+// bufSize <= 0 selects DefaultSocketBuffer. Mobile embedders must pass a
+// smaller value: 16 MB x 2 directions x 16-32 slots is a 0.5-1 GB promise the
+// phone kernel silently truncates anyway (Android clamps SO_RCVBUF to
+// net.ipv4.tcp_rmem, typically 4 MB) and iOS NetworkExtension re-tunes socket
+// buffers itself, so the call is pure memory pressure there with no gain.
+func tuneTCP(c net.Conn, bufSize int) {
+	if bufSize <= 0 {
+		bufSize = DefaultSocketBuffer
+	}
 	if tc, ok := c.(*net.TCPConn); ok {
-		_ = tc.SetReadBuffer(16 << 20)
-		_ = tc.SetWriteBuffer(16 << 20)
+		_ = tc.SetReadBuffer(bufSize)
+		_ = tc.SetWriteBuffer(bufSize)
 	}
 }
 

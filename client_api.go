@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,17 +30,57 @@ import (
 )
 
 // ClientConfig configures an embedded zhdata outbound.
+//
+// The zero value is the desktop profile (Conns 16 / Spread 8 / 16 MB socket
+// buffers / idle recycling on). On a phone that set is the wrong one — see
+// MobileClientConfig for the starting point actually meant for cellular.
 type ClientConfig struct {
 	Servers  []string             // zhdata server host:port list (multi-port = slots)
 	UUID     string               // user uuid (keysource side must know it)
 	Conns    int                  // parallel tunnel sessions; <=0 -> 16
 	Spread   int                  // max lanes one bulk stream may fan across; <=0 -> 8
-	DLPool   int                  // split pools: last N sessions are download-only homes (0 = shared)
+	DLPool   int                  // split pools: last N sessions are download-only homes; 0 = SHARED (note: the CLI default is -1 = auto half-split, so an embedder wanting the desktop split must pass -1 explicitly)
 	SlotBase int                  // first slot index (run several outbounds without takeover conflicts)
 	Train    int                  // seconds between idle training frames; 0 = off
+	Migrate  int                  // stalled-lane whole-backlog migration; 0 = off. Off is also the right answer on cellular: RTT jitter trips the 600ms stall detector and re-injecting a up-to-6MB backlog doubles billed upload.
 	DeviceID []byte               // 16-byte device id; empty -> random per process
 	LogLevel string               // none|error|warning|info|debug ("" = keep current)
 	Logf     func(string, ...any) // optional sink for core log lines (printf-style)
+
+	// Mobile/embedder knobs; zero = the desktop behaviour above.
+	SocketBuffer   int        // per-direction socket buffer per session; <=0 = 16 MB. 16 MB x 2 x 16 slots is a 0.5 GB promise a phone kernel truncates anyway — pass 2-4 MB.
+	IdleRecycleSec int        // idle-session re-dial age; 0 = desktop 25s/10s, >0 = that age for every pool, <0 = recycling off (recommended on cellular)
+	Resolver       ResolverFn // resolve the TUNNEL SERVER host through the platform stub resolver; nil = built-in UDP :53 fallback (loops inside a protected tunnel)
+	Debug          int        // DebugFrames|DebugFlow|DebugBucket; the ZHD_* env vars are unreachable from a mobile process
+}
+
+// MobileClientConfig returns a ClientConfig with the parameter set that makes
+// sense on a phone, so an app does not have to rediscover which desktop
+// tunings are actively harmful on cellular:
+//
+//	Conns 8 / Spread 4 / DLPool -1 (auto half-split) — a base station and its
+//	        NAT carry far fewer concurrent flows than a fixed line; -conns 32
+//	        was already the safe ceiling on a home line, and 64 got 24/64
+//	        sessions killed in one burst (开发方案 §64-槽生产回滚).
+//	Train 0, Migrate 0     — padding frames and backlog re-injection are
+//	        billed bytes for a shaping effect cellular does not have.
+//	IdleRecycleSec -1      — the 25s/10s re-dial loop exists to defeat a
+//	        fixed-line ISP's per-flow decay; on a phone it is ~7 TCP
+//	        handshakes a minute of pure radio wake-up.
+//	SocketBuffer 4 MB      — kernel-clamped on Android regardless; iOS
+//	        re-tunes socket buffers itself.
+func MobileClientConfig(servers []string, uuid string) *ClientConfig {
+	return &ClientConfig{
+		Servers:        servers,
+		UUID:           uuid,
+		Conns:          8,
+		Spread:         4,
+		DLPool:         -1,
+		Train:          0,
+		Migrate:        0,
+		SocketBuffer:   4 << 20,
+		IdleRecycleSec: -1,
+	}
 }
 
 // Client is an embedded zhdata outbound: one set of tunnel sessions shared by
@@ -89,15 +130,22 @@ func NewClient(cfg *ClientConfig) (*Client, error) {
 	if spread <= 0 {
 		spread = 8
 	}
+	if cfg.Debug != 0 {
+		SetDebug(cfg.Debug) // the ZHD_* env vars cannot reach a mobile process
+	}
 	o := &ClientOptions{
-		Listen:   "", // no local proxy listener: streams come from DialContext
-		Server:   strings.Join(servers, ","),
-		UUID:     cfg.UUID,
-		Conns:    conns,
-		Spread:   spread,
-		DLConns:  cfg.DLPool,
-		SlotBase: cfg.SlotBase,
-		Train:    cfg.Train,
+		Listen:         "", // no local proxy listener: streams come from DialContext
+		Server:         strings.Join(servers, ","),
+		UUID:           cfg.UUID,
+		Conns:          conns,
+		Spread:         spread,
+		DLConns:        cfg.DLPool,
+		SlotBase:       cfg.SlotBase,
+		Train:          cfg.Train,
+		Migrate:        cfg.Migrate, // was silently dropped before: an embedder could not turn lane migration off
+		SocketBuffer:   cfg.SocketBuffer,
+		IdleRecycleSec: cfg.IdleRecycleSec,
+		Resolver:       cfg.Resolver,
 	}
 	if len(cfg.DeviceID) > 0 {
 		if len(cfg.DeviceID) != deviceIDLen {
@@ -260,6 +308,30 @@ type memConn struct {
 
 	closeOnce sync.Once
 	stream    *cStream // set by DialContext: Close() also tears the stream down
+
+	// appConn deadlines as unixnano, 0 = no deadline. Only the app-facing
+	// half uses them; the pump half relies on blocking io.Pipe semantics (see
+	// the SetDeadline block below for why).
+	rdDeadline atomic.Int64
+	wdDeadline atomic.Int64
+	rdFailed   atomic.Pointer[deadlineError] // set once a direction's deadline expires
+	wdFailed   atomic.Pointer[deadlineError]
+}
+
+// setDeadlines stores both directions (0 = clear). Zero times mean "no
+// deadline" and keep Read/Write on the allocation-free io.Pipe fast path —
+// note time.Time{}.UnixNano() is a large NEGATIVE number, not 0, so the
+// zero check has to happen before conversion.
+func (m *memConn) setDeadlines(readAt, writeAt time.Time) {
+	m.rdDeadline.Store(unixOrZero(readAt))
+	m.wdDeadline.Store(unixOrZero(writeAt))
+}
+
+func unixOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
 }
 
 func newMemConn() *memConn {
@@ -284,9 +356,6 @@ func (m *memConn) closeAll() {
 // appConn is the handle the embedder gets from DialContext.
 type appConn struct{ m *memConn }
 
-func (a *appConn) Read(p []byte) (int, error)  { return a.m.toAppR.Read(p) }
-func (a *appConn) Write(p []byte) (int, error) { return a.m.fromAppW.Write(p) }
-
 // CloseWrite half-closes app->tunnel (tClose with finSeq on the wire).
 func (a *appConn) CloseWrite() error {
 	a.m.fromAppW.Close()
@@ -303,14 +372,137 @@ func (a *appConn) Close() error {
 	return nil
 }
 
-// Deadlines: the pumps set deadlines on proxy sockets; an in-memory conn
-// blocks in Read/Write (io.Pipe) instead, which is the same observable
-// behaviour for both sides (block until data / block until drained).
-func (a *appConn) SetDeadline(time.Time) error      { return nil }
-func (a *appConn) SetReadDeadline(time.Time) error  { return nil }
-func (a *appConn) SetWriteDeadline(time.Time) error { return nil }
-func (a *appConn) LocalAddr() net.Addr              { return tunnelAddr{} }
-func (a *appConn) RemoteAddr() net.Addr             { return tunnelAddr{} }
+// Deadlines are REAL on appConn and deliberately no-ops on pumpSide.
+//
+// appConn is the embedder's handle, and a caller like a sing-box outbound
+// treats SetReadDeadline as load-bearing: with the old stub (`return nil`) its
+// "give up after N seconds" never fired and the caller just hung. The
+// in-memory conn is built on io.Pipe, which has no interruptible read, so a
+// deadline is enforced by failing that pipe direction with a timeout error
+// when the timer fires: io.Pipe's Read is all-or-nothing, so killing it loses
+// no bytes, and the blocked goroutine is released rather than leaked.
+// A direction that expires stays failed (the caller is giving up on the
+// connection anyway) — and the error satisfies net.Error.Timeout() and
+// errors.Is(err, os.ErrDeadlineExceeded).
+//
+// pumpSide keeps the no-ops on purpose: pumpUp calls s.local.SetReadDeadline
+// (2 min) on the assumption it is advisory, and making that real would abort
+// every app connection that merely sits idle for two minutes (a websocket
+// ping-pong session would die).
+
+func (a *appConn) Read(p []byte) (int, error) {
+	d := a.m.rdDeadline.Load()
+	if d == 0 {
+		return a.m.toAppR.Read(p)
+	}
+	if e := a.m.rdFailed.Load(); e != nil {
+		return 0, e
+	}
+	return pipeReadDeadline(a.m.toAppR, p, time.Unix(0, d), "read", &a.m.rdFailed)
+}
+
+func (a *appConn) Write(p []byte) (int, error) {
+	d := a.m.wdDeadline.Load()
+	if d == 0 {
+		return a.m.fromAppW.Write(p)
+	}
+	if e := a.m.wdFailed.Load(); e != nil {
+		return 0, e
+	}
+	return pipeWriteDeadline(a.m.fromAppW, p, time.Unix(0, d), "write", &a.m.wdFailed)
+}
+
+// pipeReadDeadline reads until d. On expiry the pipe is failed with a timeout
+// error, which both unblocks the pending read (no bytes were consumed) and
+// marks the direction, so later reads report the same timeout instead of
+// io.Pipe's generic io.ErrClosedPipe.
+func pipeReadDeadline(r *io.PipeReader, p []byte, d time.Time, op string, slot *atomic.Pointer[deadlineError]) (int, error) {
+	type res struct {
+		n   int
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		n, err := r.Read(p)
+		ch <- res{n, err}
+	}()
+	t := time.NewTimer(time.Until(d))
+	defer t.Stop()
+	select {
+	case v := <-ch:
+		return v.n, v.err
+	case <-t.C:
+		// The read may have completed at the same instant: take the bytes
+		// rather than throw them away.
+		select {
+		case v := <-ch:
+			return v.n, v.err
+		default:
+		}
+		err := &deadlineError{op: op}
+		slot.Store(err)
+		r.CloseWithError(err)
+		return 0, err
+	}
+}
+
+func pipeWriteDeadline(w *io.PipeWriter, p []byte, d time.Time, op string, slot *atomic.Pointer[deadlineError]) (int, error) {
+	type res struct {
+		n   int
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		n, err := w.Write(p)
+		ch <- res{n, err}
+	}()
+	t := time.NewTimer(time.Until(d))
+	defer t.Stop()
+	select {
+	case v := <-ch:
+		return v.n, v.err
+	case <-t.C:
+		select {
+		case v := <-ch:
+			return v.n, v.err
+		default:
+		}
+		err := &deadlineError{op: op}
+		slot.Store(err)
+		w.CloseWithError(err) // unblocks Write; pumpUp sees a failed uplink
+		return 0, err
+	}
+}
+
+// deadlineError is an in-memory conn deadline: net.Error (so Timeout()-aware
+// callers react correctly) and errors.Is-compatible with os.ErrDeadlineExceeded.
+type deadlineError struct{ op string }
+
+func (e *deadlineError) Error() string   { return "zhdata: " + e.op + " deadline exceeded" }
+func (e *deadlineError) Timeout() bool   { return true }
+func (e *deadlineError) Temporary() bool { return true }
+func (e *deadlineError) Is(target error) bool {
+	return target == os.ErrDeadlineExceeded
+}
+
+// SetDeadline arms both directions. A zero time clears them (back to the
+// allocation-free blocking fast path).
+func (a *appConn) SetDeadline(t time.Time) error {
+	a.m.setDeadlines(t, t)
+	return nil
+}
+
+func (a *appConn) SetReadDeadline(t time.Time) error {
+	a.m.setDeadlines(t, time.Unix(0, a.m.wdDeadline.Load()))
+	return nil
+}
+
+func (a *appConn) SetWriteDeadline(t time.Time) error {
+	a.m.setDeadlines(time.Unix(0, a.m.rdDeadline.Load()), t)
+	return nil
+}
+func (a *appConn) LocalAddr() net.Addr { return tunnelAddr{} }
+func (a *appConn) RemoteAddr() net.Addr { return tunnelAddr{} }
 
 // pumpSide is the local end the stream pumps use (cStream.local).
 type pumpSide struct{ m *memConn }

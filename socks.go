@@ -4,18 +4,11 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 )
 
-var dbgOn = os.Getenv("ZHD_DEBUG") != ""
-
-// dbg is the ZHD_DEBUG=1 protocol-frame trace (on top of -loglevel debug).
-// Timestamps come from the log package itself.
-func dbg(format string, v ...any) {
-	if dbgOn {
-		logDbg("dbg", format, v...)
-	}
-}
+// dbg() and the debug bitmask live in debug.go: they are runtime-settable
+// (SetDebug / ClientConfig.Debug), not environment-only, so a mobile embedder
+// can turn on frame tracing at all.
 
 // socksAccept performs a SOCKS5 CONNECT handshake as the server side
 // (used by the client tunnel's local listener). It takes an io.ReadWriter so

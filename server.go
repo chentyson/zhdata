@@ -1,4 +1,11 @@
+//go:build !mobile
+
 package zhdata
+
+// Server half of the core. Excluded from mobile builds (`-tags mobile`), which
+// only need the client stack: this file drags in keyStore (sqlite users),
+// relay, bandwidth caps and the admin API, none of which exist on a phone.
+// Symbols the client also needs live in shared.go instead.
 
 import (
 	"context"
@@ -67,11 +74,6 @@ type serverApp struct {
 
 	stopCh  chan struct{}
 	stopped atomic.Bool
-}
-
-type dnsEntry struct {
-	ips  []string
-	expA int64 // unixnano expiry
 }
 
 // trafficCount is one uuid's cumulative tunnel byte counter (admin
@@ -287,17 +289,6 @@ func (a *serverApp) gapWatchLoop() {
 	}
 }
 
-// splitCSV splits a comma-separated list, trimming spaces, dropping empties.
-func splitCSV(s string) []string {
-	var out []string
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
 // watchKeys hot-reloads the user key sources every keyReloadInterval.
 func (a *serverApp) watchKeys() {
 	t := time.NewTicker(keyReloadInterval)
@@ -362,7 +353,7 @@ func (a *serverApp) acceptLoop(ln net.Listener) {
 }
 
 func (a *serverApp) handle(c net.Conn) {
-	tuneTCP(c)
+	tuneTCP(c, DefaultSocketBuffer)
 	raddr, _, _ := net.SplitHostPort(c.RemoteAddr().String())
 	c.SetDeadline(deadline(handshakeTimeout))
 	buf := make([]byte, handshakeLen)
@@ -1738,20 +1729,7 @@ func shortDevice(d [16]byte) string {
 	return hex.EncodeToString(d[:])
 }
 
-func addrHost(atyp byte, addr []byte) string {
-	switch atyp {
-	case atypIPv4:
-		return net.IPv4(addr[0], addr[1], addr[2], addr[3]).String()
-	case atypIPv6:
-		return net.IP(addr).String()
-	default:
-		return string(addr)
-	}
-}
-
-func addrStr(atyp byte, addr []byte, port uint16) string {
-	return fmt.Sprintf("%s:%d", addrHost(atyp, addr), port)
-}
+// addrHost / addrStr live in shared.go (the client uses addrStr too).
 
 func short(uuid string) string {
 	if len(uuid) <= 8 {

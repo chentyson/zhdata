@@ -6,6 +6,7 @@ package zhdata
 // lives here.
 
 import (
+	"context"
 	"encoding/hex"
 	"sync/atomic"
 )
@@ -89,45 +90,11 @@ func LogDbg(tag, format string, v ...any)  { logAt(lvlDebug, tag, format, v...) 
 var logSink atomic.Pointer[func(level int, tag, msg string)]
 
 // ---------------- server ----------------
-
-// ServerOptions configures a zhdata server (tunnel endpoint).
-type ServerOptions struct {
-	Listen      string // comma-separated public ports (required)
-	Users       string // comma-separated txt/json/sqlite key sources (required)
-	Backend     string // "direct" (default) | socks addr | "zhdata" = byte-level relay upstream
-	Upstream    string // with Backend "zhdata": comma-separated upstream zhdata host:port (round-robin per connection)
-	MaxClients  int    // compat alias for the session cap
-	MaxSessions int    // concurrent tunnel sessions; <=0 = unlimited
-	Decoy       string // host:port to splice non-protocol traffic
-	AdminAddr   string // admin API listen address (empty = off)
-	AdminToken  string // optional Bearer token for admin /v1/*
-	QueryHost   string // reserved account-query hostname (DefaultQueryHost; empty = off)
-	QueryURL    string // account source URL for the query handler, %s = uuid (empty = off)
-	Verbose     bool
-}
-
-// Server is a running zhdata server. Type alias of the internal serverApp so
-// its methods (Addr/Close/AdminAddr/...) are reachable.
-type Server = serverApp
-
-// NewServer binds the tunnel listeners (and the admin API when requested) and
-// starts serving. Call Close to stop.
-func NewServer(o *ServerOptions) (*Server, error) {
-	return newServerApp(serverConfig{
-		listen:      o.Listen,
-		usersPath:   o.Users,
-		backend:     o.Backend,
-		upstream:    o.Upstream,
-		maxClients:  o.MaxClients,
-		maxSessions: o.MaxSessions,
-		decoy:       o.Decoy,
-		adminAddr:   o.AdminAddr,
-		adminToken:  o.AdminToken,
-		queryHost:   o.QueryHost,
-		queryURL:    o.QueryURL,
-		verbose:     o.Verbose,
-	})
-}
+//
+// ServerOptions / Server / NewServer are declared in api_server.go
+// (`//go:build !mobile`): the server half pulls in serverApp, and serverApp
+// pulls in keysource.go's sqlite driver. A mobile build has no server, so it
+// must not see these symbols at all.
 
 // ---------------- socks/mixed client stack ----------------
 
@@ -146,7 +113,15 @@ type ClientOptions struct {
 	DLConns  int
 	SlotBase int
 	Verbose  bool
+
+	// Embedder/mobile knobs; zero = today's desktop behaviour.
+	SocketBuffer   int         // per-direction socket buffer per session; <=0 = DefaultSocketBuffer (16 MB). Phones need single-digit MB.
+	IdleRecycleSec int         // idle-session re-dial age; 0 = desktop 25s/10s, >0 = that age for every pool, <0 = recycling off
+	Resolver       ResolverFn  // how to resolve the TUNNEL SERVER host (nil = built-in multi-resolver fallback)
 }
+
+// ResolverFn resolves a hostname to addresses. See ClientOptions.Resolver.
+type ResolverFn func(ctx context.Context, host string) ([]string, error)
 
 // ClientApp is the multi-session tunnel client (socks side). Alias of the
 // internal clientApp so Addr/Close stay reachable.
@@ -154,17 +129,20 @@ type ClientApp = clientApp
 
 func NewClientApp(o *ClientOptions) (*ClientApp, error) {
 	return newClientApp(clientConfig{
-		listen:   o.Listen,
-		server:   o.Server,
-		uuid:     o.UUID,
-		deviceID: o.DeviceID,
-		conns:    o.Conns,
-		spread:   o.Spread,
-		train:    o.Train,
-		migrate:  o.Migrate,
-		dlconns:  o.DLConns,
-		slotbase: o.SlotBase,
-		verbose:  o.Verbose,
+		listen:         o.Listen,
+		server:         o.Server,
+		uuid:           o.UUID,
+		deviceID:       o.DeviceID,
+		conns:          o.Conns,
+		spread:         o.Spread,
+		train:          o.Train,
+		migrate:        o.Migrate,
+		dlconns:        o.DLConns,
+		slotbase:       o.SlotBase,
+		verbose:        o.Verbose,
+		sockbuf:        o.SocketBuffer,
+		idleRecycleSec: o.IdleRecycleSec,
+		resolver:       o.Resolver,
 	})
 }
 

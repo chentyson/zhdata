@@ -1,3 +1,5 @@
+//go:build !mobile
+
 package zhdata
 
 // The user view for a panel sqlite database (zhdata-admin-api.md §2, 核心接口文档 §3.6).
