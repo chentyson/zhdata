@@ -157,11 +157,20 @@ func TestQueryAccountFromAdminPushedFields(t *testing.T) {
 		t.Fatalf("devs: %+v", q.Data)
 	}
 
-	// the query stream must be traffic-accounted like a real backend stream
-	waitFor(t, func() bool {
-		row, ok := statsRow(statsOf(t, admin.URL, ""), uuid)
-		return ok && row.Up >= 64 && row.Down >= 256
-	}, "query stream bytes counted in /v1/stats")
+	// the query stream must be traffic-accounted like a real backend stream.
+	// Bounded loop instead of waitFor() because CI failed this with no numbers:
+	// "timeout" alone cannot tell an unmetered stream from a small response.
+	deadline := time.Now().Add(8 * time.Second)
+	var row statsUserRow
+	var ok bool
+	for time.Now().Before(deadline) {
+		row, ok = statsRow(statsOf(t, admin.URL, ""), uuid)
+		if ok && row.Up >= 64 && row.Down >= 256 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("query stream bytes not counted in /v1/stats: found=%v up=%d down=%d (want up>=64 down>=256)", ok, row.Up, row.Down)
 }
 
 // (b) session uuid without account data and without -query-url -> code 404
