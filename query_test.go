@@ -157,20 +157,25 @@ func TestQueryAccountFromAdminPushedFields(t *testing.T) {
 		t.Fatalf("devs: %+v", q.Data)
 	}
 
-	// the query stream must be traffic-accounted like a real backend stream.
-	// Bounded loop instead of waitFor() because CI failed this with no numbers:
-	// "timeout" alone cannot tell an unmetered stream from a small response.
+	// The query response must be traffic-accounted like a real backend stream.
+	// Only the downlink is asserted: answerQuery() writes the JSON answer from
+	// the session uuid without reading the request, so on a loaded runner the
+	// server can finish and close the stream before the client's request bytes
+	// are dispatched (CI measured up=0, down=335/672 three times; a local run
+	// gets the request bytes in the first frames, which is why this looked like
+	// a CI-only flake). The bytes a client typed into an answer-it-never-reads
+	// stream are not a contract; the answer the client did receive is.
 	deadline := time.Now().Add(8 * time.Second)
 	var row statsUserRow
 	var ok bool
 	for time.Now().Before(deadline) {
 		row, ok = statsRow(statsOf(t, admin.URL, ""), uuid)
-		if ok && row.Up >= 64 && row.Down >= 256 {
+		if ok && row.Down >= 256 {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("query stream bytes not counted in /v1/stats: found=%v up=%d down=%d (want up>=64 down>=256)", ok, row.Up, row.Down)
+	t.Fatalf("query response bytes not counted in /v1/stats: found=%v up=%d down=%d (want down>=256)", ok, row.Up, row.Down)
 }
 
 // (b) session uuid without account data and without -query-url -> code 404

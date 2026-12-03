@@ -93,14 +93,31 @@ func usersFileWith(t *testing.T, uuids ...string) string {
 
 func waitFor(t *testing.T, cond func() bool, msg string) {
 	t.Helper()
-	deadline := time.Now().Add(8 * time.Second)
+	waitForDur(t, 8*time.Second, cond, msg)
+}
+
+// waitForDur is waitFor with an explicit budget. Tests whose observation window
+// is a fraction of a second (kill a lane mid-upload) need a longer window on a
+// loaded CI runner, where the goroutine that starts the observation can be
+// descheduled for longer than the event lasts.
+func waitForDur(t *testing.T, budget time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	if !pollUntil(budget, cond) {
+		t.Fatal("timeout: " + msg)
+	}
+}
+
+// pollUntil is waitForDur without the t.Fatal, for tests that want to retry the
+// whole scenario instead of failing on one missed timing window.
+func pollUntil(budget time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(budget)
 	for time.Now().Before(deadline) {
 		if cond() {
-			return
+			return true
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatal("timeout: " + msg)
+	return false
 }
 
 // httpThroughTunnel performs a plain HTTP GET via the client socks listener.
@@ -857,61 +874,79 @@ func TestRetransmitSurvivesSessionKill(t *testing.T) {
 	}
 	sum := sha256Hex(bytes.Repeat(seed, nchunks))
 
-	c, err := socksDial(cli.Addr(), atypDomain, []byte(host), port)
-	if err != nil {
-		t.Fatal(err)
+	// Kill a non-owner SPREAD lane of the single legacy stream mid-upload: the
+	// frames in that lane's TCP are lost; the client must retransmit them on the
+	// surviving lane (per-stream send window) and the body must arrive
+	// byte-exact. grpKey=="" ensures we target the legacy (non-bucketed) path.
+	//
+	// The window is short by nature: the stream has to be spread over >=2 lanes,
+	// the member lane has to have taken >=8 frames, and all of it has to be
+	// noticed while the upload is still running. One attempt is a coin flip on a
+	// loaded CI runner (and sometimes at home), so retry the upload instead of
+	// turning a scheduling hiccup into a red build.
+	var c net.Conn
+	var writeErr chan error
+	killed := false
+	for attempt := 1; attempt <= 5 && !killed; attempt++ {
+		var derr error
+		c, derr = socksDial(cli.Addr(), atypDomain, []byte(host), port)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		c.SetDeadline(time.Now().Add(60 * time.Second))
+		fmt.Fprintf(c, "POST /h HTTP/1.0\r\nContent-Length: %d\r\n\r\n", chunk*nchunks)
+
+		writeErr = make(chan error, 1)
+		conn := c
+		go func() {
+			for i := 0; i < nchunks; i++ {
+				if _, werr := conn.Write(seed); werr != nil {
+					writeErr <- werr
+					return
+				}
+				time.Sleep(2 * time.Millisecond) // pace so frames are in flight when the lane dies
+			}
+			writeErr <- nil
+		}()
+
+		killed = pollUntil(5*time.Second, func() bool {
+			srv.stmMu.Lock()
+			defer srv.stmMu.Unlock()
+			for _, st := range srv.streams {
+				if st.grpKey != "" || st.owner == nil || len(st.members) < 2 {
+					continue // legacy stream spread over >=2 lanes
+				}
+				for sh := range st.members {
+					if sh == st.owner {
+						continue // kill a non-owner spread lane, not the home
+					}
+					st.mu.Lock()
+					n := uint32(0)
+					if la := st.laneHi[sh]; la != nil {
+						n = la.count
+					}
+					st.mu.Unlock()
+					if n < 8 {
+						continue
+					}
+					sh.sess.close() // the spread lane's TCP dies mid-upload
+					return true
+				}
+			}
+			return false
+		})
+		if !killed {
+			c.Close()
+			<-writeErr
+			if attempt < 5 {
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
+	}
+	if !killed {
+		t.Fatal("no spread lane with >=8 frames was observed in 5 upload attempts")
 	}
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(60 * time.Second))
-	fmt.Fprintf(c, "POST /h HTTP/1.0\r\nContent-Length: %d\r\n\r\n", chunk*nchunks)
-
-	writeErr := make(chan error, 1)
-	go func() {
-		for i := 0; i < nchunks; i++ {
-			if _, err := c.Write(seed); err != nil {
-				writeErr <- err
-				return
-			}
-			time.Sleep(time.Millisecond) // pace so frames are in flight when the lane dies
-		}
-		writeErr <- nil
-	}()
-
-	killed := false
-	// Kill a non-owner SPREAD lane of the single legacy stream mid-upload:
-	// the frames in that lane's TCP are lost; the client must retransmit them
-	// on the surviving lane (per-stream send window) and the body must arrive
-	// byte-exact. grpKey=="" ensures we target the legacy (non-bucketed) path.
-	waitFor(t, func() bool {
-		srv.stmMu.Lock()
-		defer srv.stmMu.Unlock()
-		for _, st := range srv.streams {
-			if st.grpKey != "" || st.owner == nil || len(st.members) < 2 {
-				continue // legacy stream spread over >=2 lanes
-			}
-			for sh := range st.members {
-				if sh == st.owner {
-					continue // kill a non-owner spread lane, not the home
-				}
-				st.mu.Lock()
-				n := uint32(0)
-				if la := st.laneHi[sh]; la != nil {
-					n = la.count
-				}
-				st.mu.Unlock()
-				if n < 8 {
-					continue
-				}
-				sh.sess.close() // the spread lane's TCP dies mid-upload
-				killed = true
-				return true
-			}
-		}
-		return false
-	}, "a spread lane to receive frames before being killed")
-	if !killed {
-		t.Fatal("no lane was killed")
-	}
 
 	if err := <-writeErr; err != nil {
 		t.Fatalf("upload write failed: %v", err)
