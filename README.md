@@ -83,9 +83,12 @@ conn, err := cli.DialContext(ctx, "api.example.com", 443) // 内存流直连，�
 
 ## 发布
 
-tag 纯 semver（`v0.15.3`）→ `.github/workflows/release.yml` 构建六平台并上传
-`zhdata-{windows,linux,macos}-{64,arm64}.zip`。zhenhanvn 按 `bin/zhdata/zhdata(.exe)` +
-`-c {0}` 启动，契约见接口文档 §2/§4。
+tag 纯 semver（`v0.15.9`）→ `.github/workflows/release.yml` 构建六平台
+`zhdata-{windows,linux,macos}-{64,arm64}.zip`，并把 tag 镜像到公开仓库
+`chentyson/zhdata`、在其上创建 Release（公开仓库只承载二进制与 tag；
+Go module `github.com/chentyson/zhdata` 也按该仓库的 tag 解析）。
+需要仓库 secret `RELEASE_TOKEN`（可写 `chentyson/zhdata` 的 PAT）。
+zhenhanvn 按 `bin/zhdata/zhdata(.exe)` + `-c {0}` 启动，契约见接口文档 §2/§4。
 
 ## 目录
 

@@ -2,6 +2,13 @@ name: release
 
 # v2rayN core updates are GitHub Releases whose tag matches v*.*.*
 # and whose assets are exactly zhdata-<os>-<arch>.zip (amd64 -> 64).
+#
+# This repo is the private source repo. On a v*.*.* tag it builds the six
+# zips, mirrors the tag to the public release channel chentyson/zhdata and
+# creates the Release there (assets live on the public repo; the Go module
+# github.com/chentyson/zhdata is resolved by tag from it).
+# Requires repository secret RELEASE_TOKEN: a PAT that can write to
+# chentyson/zhdata (and this repo).
 on:
   push:
     tags:
@@ -9,6 +16,9 @@ on:
 
 permissions:
   contents: write
+
+env:
+  RELEASE_REPO: chentyson/zhdata
 
 jobs:
   build-and-release:
@@ -40,15 +50,15 @@ jobs:
           echo "$out"
           echo "$out" | grep -Eq '[0-9]+\.[0-9]+\.[0-9]+' || { echo "no semver in -version output" >&2; exit 1; }
 
-      - name: Upload release assets
-        uses: softprops/action-gh-release@v3.0.4
-        with:
-          fail_on_unmatched_files: true
-          make_latest: "true"
-          files: |
-            dist/release/zhdata-windows-64.zip
-            dist/release/zhdata-windows-arm64.zip
-            dist/release/zhdata-linux-64.zip
-            dist/release/zhdata-linux-arm64.zip
-            dist/release/zhdata-macos-64.zip
-            dist/release/zhdata-macos-arm64.zip
+      - name: Mirror tag and publish release on chentyson/zhdata
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${RELEASE_REPO}.git" \
+            "refs/tags/${TAG}:refs/tags/${TAG}"
+          gh release create "$TAG" dist/release/zhdata-*.zip \
+            --repo "$RELEASE_REPO" \
+            --title "$TAG" \
+            --verify-tag
