@@ -99,3 +99,4 @@ zhenhanvn 按 `bin/zhdata/zhdata(.exe)` + `-c {0}` 启动，契约见接口文�
 | `tools/` | 压测与抓包辅助小工具（`zbench`、`qspike`、`spd`、`fsrv`、`udpflood`） |
 | `zhdata-核心接口文档.md` | 与 zhenhanvn / s-ui 的接口契约（含 relay、库嵌入、日志格式） |
 | `zhdata-一级核心接入方案.md`、`开发方案.md` | 接入方案与设计背景 |
+| `zhdata-设备识别与统计改进需求.md` | 面板侧（s-ui）提出的 admin API 设备识别/统计改进需求（R1–R3，未实现） |
