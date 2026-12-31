@@ -39,6 +39,8 @@ func main() {
 	adminToken := flag.String("admin-token", "", "server: optional Bearer token required on every admin /v1/* call")
 	queryHost := flag.String("query-host", zhdata.DefaultQueryHost, "server: reserved hostname answered in-tunnel with the session uuid's account info (expiry/quota/used); empty = off")
 	queryURL := flag.String("query-url", zhdata.DefaultQueryURL, "server: account source URL fetched when the key store has no account fields, %s = uuid; empty = off")
+	dlfan := flag.Bool("dlfan", true, "server: spread one bulk download across the client's sessions like an upload fan-out (the client's -spread caps the lane count; v0.16)")
+	dlfanMin := flag.Int("dlfan-min-bytes", 256*1024, "server: downlink bytes a stream must carry before it may fan out (v0.16)")
 	configPath := flag.String("c", "", "JSON config file (zhenhanvn core mode, see config.client.example.json); explicit flags below override it")
 	logLevelFlag := flag.String("loglevel", "info", "log level: error | warning | info | debug (debug == same detail as -v)")
 	showVer := flag.Bool("version", false, "print version")
@@ -86,6 +88,8 @@ func main() {
 		adminToken:  *adminToken,
 		queryHost:   *queryHost,
 		queryURL:    *queryURL,
+		dlfan:       *dlfan,
+		dlfanMin:    *dlfanMin,
 		loglevel:    *logLevelFlag,
 		maxClients:  *maxClients,
 		maxSessions: *maxSessions,
@@ -145,18 +149,20 @@ func main() {
 			maxSessions = 0
 		}
 		app, err := zhdata.NewServer(&zhdata.ServerOptions{
-			Listen:      p.listen,
-			Users:       p.users,
-			Backend:     p.backend,
-			Upstream:    p.upstream,
-			MaxClients:  p.maxClients,
-			MaxSessions: maxSessions,
-			Decoy:       p.decoy,
-			AdminAddr:   p.admin,
-			AdminToken:  p.adminToken,
-			QueryHost:   p.queryHost,
-			QueryURL:    p.queryURL,
-			Verbose:     p.verbose,
+			Listen:        p.listen,
+			Users:         p.users,
+			Backend:       p.backend,
+			Upstream:      p.upstream,
+			MaxClients:    p.maxClients,
+			MaxSessions:   maxSessions,
+			Decoy:         p.decoy,
+			AdminAddr:     p.admin,
+			AdminToken:    p.adminToken,
+			QueryHost:     p.queryHost,
+			QueryURL:      p.queryURL,
+			DLFan:         &p.dlfan,
+			DLFanMinBytes: p.dlfanMin,
+			Verbose:       p.verbose,
 		})
 		if err != nil {
 			fatal("server: %v", err)

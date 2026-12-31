@@ -35,7 +35,7 @@ zhenhanvn 启动核心：  bin/zhdata/zhdata.exe -c config.json     （cwd = bin
 | 前台常驻 | 不 fork、不守护；启动 100ms 内 `HasExited` 即失败 |
 | 停止 | zhenhanvn 用 `Process.Kill()`（Windows=TerminateProcess），**不发信号**；核心无状态文件，强杀无损。reload = 杀进程后重启 |
 | 单进程 | 核心不自管子进程（Windows Kill 不带子进程树） |
-| CLI 兼容 | 全部配置字段都有同名 CLI flag（`-mode/-listen/-server/-uuid/-users/-backend/-upstream/-max-clients/-max-sessions/-decoy/-v/-device-id/-conns/-spread/-train/-migrate/-dlconns/-slotbase/-pprof/-admin/-admin-token/-loglevel`），显式 CLI > 配置文件 > 默认 |
+| CLI 兼容 | 全部配置字段都有同名 CLI flag（`-mode/-listen/-server/-uuid/-users/-backend/-upstream/-max-clients/-max-sessions/-decoy/-v/-device-id/-conns/-spread/-train/-migrate/-dlconns/-slotbase/-dlfan/-dlfan-min-bytes/-pprof/-admin/-admin-token/-loglevel`），显式 CLI > 配置文件 > 默认 |
 | 构建路径 | v0.15.2 起仓库是 Go module `github.com/chentyson/zhdata`：可执行入口在 `./cmd/zhdata`（`go build ./cmd/zhdata`，`build.sh`/`build.ps1` 已改），产物名与 flag 语义不变；根包是可直接嵌入的库（§8） |
 
 C# 注册示例（CoreInfoManager.InitCoreInfo）：
@@ -75,7 +75,7 @@ new CoreInfo {
 | `loglevel` | string | `info` | `none` \| `error` \| `warning` \| `info` \| `debug`（§5） |
 | `verbose` | bool | false | 兼容字段：true ≡ `loglevel: "debug"` |
 | `conns` | int | 1 | 并行会话数 1–64（建议 16–32） |
-| `spread` | int | 8 | 单大流 fan-out lane 上限（自动 cap 到 conns） |
+| `spread` | int | 8 | 单大流 fan-out lane 上限，**上传与下载双向生效**（v0.15.10+ 下载侧也 fan-out，见 §6）；自动 cap 到 conns |
 | `dlconns` | int | -1 | 下载/上传池分离：-1=auto(conns/2)，0=共享 |
 | `migrate` | int | 1 | 卡 lane 整体迁移开关 |
 | `train` | int | 0 | 空闲训练帧秒数（0=关） |
@@ -83,6 +83,8 @@ new CoreInfo {
 | `pprof` | string | 空 | `127.0.0.1:6060` 开 pprof |
 | `admin` | string | 空 | server 侧：admin 管理 API 监听地址（如 `127.0.0.1:6070`）；空 = 关闭。契约要求只绑 loopback |
 | `admin_token` | string | 空 | server 侧：可选 Bearer token；设置后所有 admin `/v1/*` 必须带 `Authorization: Bearer <token>`（§3.6） |
+| `dlfan` | bool | true | server 侧（v0.15.10+）：下行 fan-out 开关。开启后单条大流下载自动 spread 到客户端的多个会话（与上传 spread 同机制）；false = 完全关闭 |
+| `dlfan_min_bytes` | int | 262144 | server 侧（v0.15.10+）：一条流的下行累计字节超过该阈值才允许 fan-out（避免小流白白提案） |
 
 - **未知字段容忍**：新版 zhenhanvn 多写的字段旧核心直接忽略（不会启动失败）。
 - **优先级**：显式 CLI flag > 配置文件 > 默认值（纯 CLI 旧用法完全不变）。
@@ -258,6 +260,7 @@ ExecStart=/opt/zhdata/zhdata-tunnel-linux-amd64 -mode server -listen :49888,:498
 | `-max-clients 100` | 100 | v0.15.0 起作为兼容别名使用；等价于服务端全局并发 zhdata tunnel session 上限。不是客户数，也不是终端数。150 台终端 × 32 slot = 4800 条并发 session，因此当前 100 会拒绝其余连接，需设到至少 4800，并留重连/幽灵连接余量。 |
 | `-max-sessions <N>` | 推荐新增 | 服务端全局并发 tunnel session 资源上限；`<=0` 表示不限制。若同时存在 `-max-clients`，显式 `-max-sessions` 优先。 |
 | `-v` | 开启 | 旧 verbose 开关。当前代码中等价于 `loglevel=debug`；如果不显式设置 `-loglevel`，服务会输出 debug 级日志 |
+| `-dlfan` / `-dlfan-min-bytes` | 默认 `true` / `262144` | v0.15.10+ 下行 fan-out 开关与单流阈值（§6「单流下载 fan-out」）。C498 现有 unit 未显式设置 = 默认开启；要关掉在 ExecStart 加 `-dlfan=false` |
 
 注意：
 
@@ -468,6 +471,7 @@ zhenhanvn 侧解析/过滤正则（可直接用于着色/过滤）：
 | TUN | zhdata 无 tun 入站；TUN 模式需走 sing-box 前置 → zhdata socks 的链式方案（框架侧设计） |
 | 组节点（PolicyGroup/ProxyChain） | 白名单只含 Xray/sing_box（框架侧） |
 | 协议兼容 | magic `zhv7`：握手携带每次进程随机 `device_id`；服务端显式回认证 OK/reject（reject 带 reason）。服务端同时接受 `zhv6`/`zhv5`/`zhv4` 旧客户端。新客户端需配 v0.15.0 服务端。 |
+| 单流下载 fan-out | **v0.15.10 起**：`spread` 对下载方向同样生效。服务端在一条流的下行超过 `-dlfan-min-bytes`（默认 256 KiB）后，向客户端提案把该流 spread 到客户端的其它会话（`tDlFan`→`tDlFanAck` 握手），随后每帧 DATA 带序号（`tDataS`）轮转写入各 lane，客户端按序重组后才交给应用 socket；lane 死亡由服务端重放环 + 客户端 `tDlHole` 请求恢复，`tDlAck` 上报已交付前缀用于裁剪重放环。lane 数上限 = 客户端上报的 `spread`（`tCaps`，客户端每条会话建立时上报）。`-dlfan=false` 或客户端 `spread=1` 时完全不启用；旧服务端/旧客户端组合自动退化为单 lane（新帧类型互相忽略）。**注意**：owner 会话死亡仍按既有语义整条流失败（应用重试），fan lane 死亡才走重放恢复。 |
 
 ## 7. zhenhanvn 开发者验收清单
 

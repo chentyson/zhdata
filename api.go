@@ -15,6 +15,13 @@ import (
 // and GET /v1/version reports the same string; both stay parseable by
 // zhenhanvn's `v?(?<version>\d+\.\d+\.\d+)`.
 //
+// v0.15.10 adds downlink fan-out: `spread` now also caps how many sessions one
+// bulk DOWNLOAD spreads across. The server proposes lanes once a stream's
+// downlink passes -dlfan-min-bytes (tDlFan/tDlFanAck handshake, seq-tagged
+// tDataS frames, replay ring + tDlHole/tDlAck recovery); the client reports its
+// budget via tCaps on every session. Old peers degrade to single-lane (unknown
+// frame types are ignored), so the protocol stays backward compatible.
+//
 // v0.15.6 adds per-uuid bandwidth caps (bwlimit.go): one token bucket per user
 // per direction, shared by every session and stream that user owns (the client
 // runs -conns 32, so a per-session cap would be 32x the intent). The caps travel
@@ -31,7 +38,7 @@ import (
 // 5s while nothing is running; genuine session deaths are logged at warning;
 // the idle recycle prefers streamless slots (v0.11.9 stream-loss vs v0.12.4
 // stale-bucket balance).
-const Version = "0.15.9"
+const Version = "0.15.10"
 
 // Reserved in-tunnel account query defaults (v0.15.4; -query-host/-query-url,
 // see zhdata-核心接口文档.md §3.8). The CLI uses these as flag defaults; the
@@ -115,9 +122,9 @@ type ClientOptions struct {
 	Verbose  bool
 
 	// Embedder/mobile knobs; zero = today's desktop behaviour.
-	SocketBuffer   int         // per-direction socket buffer per session; <=0 = DefaultSocketBuffer (16 MB). Phones need single-digit MB.
-	IdleRecycleSec int         // idle-session re-dial age; 0 = desktop 25s/10s, >0 = that age for every pool, <0 = recycling off
-	Resolver       ResolverFn  // how to resolve the TUNNEL SERVER host (nil = built-in multi-resolver fallback)
+	SocketBuffer   int        // per-direction socket buffer per session; <=0 = DefaultSocketBuffer (16 MB). Phones need single-digit MB.
+	IdleRecycleSec int        // idle-session re-dial age; 0 = desktop 25s/10s, >0 = that age for every pool, <0 = recycling off
+	Resolver       ResolverFn // how to resolve the TUNNEL SERVER host (nil = built-in multi-resolver fallback)
 }
 
 // ResolverFn resolves a hostname to addresses. See ClientOptions.Resolver.

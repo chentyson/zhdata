@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,18 +25,20 @@ import (
 )
 
 type serverConfig struct {
-	listen      string
-	usersPath   string
-	backend     string // "direct", socks addr like 127.0.0.1:12345, or "zhdata" = byte-level relay to upstream
-	upstream    string // with backend "zhdata": comma-separated upstream zhdata host:port (round-robin per connection)
-	maxClients  int
-	maxSessions int
-	decoy       string // optional host:port for fallback splice of non-protocol traffic
-	adminAddr   string // admin API listen address (zhdata-admin-api.md §1); empty = off
-	adminToken  string // optional Bearer token for /v1/* admin endpoints
-	queryHost   string // reserved account-query hostname (queryHost); empty = off
-	queryURL    string // account source URL for the query handler, %s = uuid; empty = off
-	verbose     bool
+	listen        string
+	usersPath     string
+	backend       string // "direct", socks addr like 127.0.0.1:12345, or "zhdata" = byte-level relay to upstream
+	upstream      string // with backend "zhdata": comma-separated upstream zhdata host:port (round-robin per connection)
+	maxClients    int
+	maxSessions   int
+	decoy         string // optional host:port for fallback splice of non-protocol traffic
+	adminAddr     string // admin API listen address (zhdata-admin-api.md §1); empty = off
+	adminToken    string // optional Bearer token for /v1/* admin endpoints
+	queryHost     string // reserved account-query hostname (queryHost); empty = off
+	queryURL      string // account source URL for the query handler, %s = uuid; empty = off
+	dlfanOff      bool   // v0.16: -dlfan=false disables downlink fan-out entirely
+	dlfanMinBytes int    // v0.16: downlink bytes a stream must carry before it may fan out (0 = default)
+	verbose       bool
 }
 
 type serverApp struct {
@@ -48,6 +51,10 @@ type serverApp struct {
 	devices map[string]map[[16]byte]int // uuid -> device_id -> active session count
 	active  int
 	estab   atomic.Uint64 // sessions established (for tests/observability)
+
+	// v0.16 downlink fan-out observability (also pinned by tests).
+	dfanStreams atomic.Int64 // streams whose downlink fanned out
+	dfanLanes   atomic.Int64 // cumulative fan lanes attached across those streams
 
 	traffMu sync.Mutex               // guards the traffic map (entries are atomic)
 	traffic map[string]*trafficCount // uuid -> cumulative tunnel bytes since process start
@@ -101,6 +108,11 @@ type sSession struct {
 	remote  string
 	started time.Time
 
+	// v0.16: the client's announced fan budget (tCaps; spread = max lanes one
+	// bulk download may fan across). 0 = legacy client that never announced
+	// one, so its downloads never fan out.
+	capsSpread atomic.Int32
+
 	smu     sync.Mutex
 	streams map[uint16]*sStream // membership view: sids carried by this session
 	closed  bool
@@ -151,8 +163,37 @@ type sStream struct {
 	closed    bool
 	finDone   bool // CloseWrite already issued to backend
 
+	// v0.16 downlink fan-out (st.mu). Once a bulk download has carried
+	// dlfanMin bytes the server proposes spreading it across the client's
+	// other sessions exactly like an upload spreads (tDlFan -> tDlFanAck);
+	// from then on every DATA frame carries a seq (tDataS) and rides one of
+	// dlLanes. dlRing keeps the recent frames so a dead lane or a client
+	// hole report (tDlHole) can be replayed over the survivors; dlDelivered
+	// is the client-confirmed in-order prefix (tDlAck) bounding both.
+	dlFanState  int // 0 idle, 1 proposed/awaiting ack, 2 fanning, 3 disabled
+	dlAckCh     chan struct{}
+	dlLanes     []*sSession // fan lanes incl. the owner (valid in state 2)
+	dlRR        int         // round-robin cursor over dlLanes
+	dlNextSeq   uint32      // seq to assign to the next tagged frame (starts at 1)
+	dlRing      []dlRingEnt
+	dlRingB     int // ring bytes
+	dlDelivered uint32
+
 	members map[*sSession]bool // sessions carrying this stream's frames (guarded by stmMu)
 }
+
+// dlRingEnt is one buffered downlink frame kept for hole replay (v0.16).
+type dlRingEnt struct {
+	seq uint32
+	buf []byte
+}
+
+const (
+	dlFanAckTO      = 3 * time.Second // client must ack the lane proposal before the pump gives up
+	dlRingMaxFrames = 8192            // replay cache bound per fanned stream
+	dlRingMaxBytes  = 16 << 20        // ...and in bytes (pruned earlier by dlDelivered)
+	dlFanMinDefault = 256 << 10       // default downlink bytes before a stream may fan out
+)
 
 // reassembler orders seq-tagged upload frames within one stream.
 // next: next frame number to emit to the backend. buf holds out-of-order
@@ -1070,6 +1111,75 @@ func (a *serverApp) dispatch(sh *sSession, f *Frame) {
 		if st != nil {
 			a.closeStream(st, false)
 		}
+
+	case tCaps:
+		// v0.16: the client's fan budget for this session. spread (payload
+		// bytes 2:4) caps how many lanes one bulk download may fan across.
+		// Legacy clients never send tCaps, so they never fan out.
+		if len(f.Payload) >= 4 {
+			sh.capsSpread.Store(int32(binary.BigEndian.Uint16(f.Payload[2:4])))
+		}
+
+	case tDlFanAck:
+		sh.smu.Lock()
+		stAck := sh.streams[f.SID]
+		sh.smu.Unlock()
+		if stAck == nil {
+			return
+		}
+		stAck.mu.Lock()
+		if stAck.dlFanState == 1 {
+			stAck.dlFanState = 2
+			credit := dlWindowCredit(sh)
+			for _, l := range stAck.dlLanes {
+				if l != nil && l.sess != nil {
+					l.sess.onData = credit
+				}
+			}
+			if stAck.dlAckCh != nil {
+				close(stAck.dlAckCh)
+			}
+			a.dfanStreams.Add(1)
+			a.dfanLanes.Add(int64(len(stAck.dlLanes)))
+			a.logf("dl fan active sid=%d lanes=%d", stAck.sid, len(stAck.dlLanes))
+		}
+		stAck.mu.Unlock()
+
+	case tDlAck:
+		if len(f.Payload) < 4 {
+			return
+		}
+		sh.smu.Lock()
+		stAck2 := sh.streams[f.SID]
+		sh.smu.Unlock()
+		if stAck2 == nil {
+			return
+		}
+		d := binary.BigEndian.Uint32(f.Payload)
+		stAck2.mu.Lock()
+		if d > stAck2.dlDelivered {
+			stAck2.dlDelivered = d
+		}
+		for len(stAck2.dlRing) > 0 && stAck2.dlRing[0].seq <= stAck2.dlDelivered {
+			stAck2.dlRingB -= len(stAck2.dlRing[0].buf)
+			stAck2.dlRing[0] = dlRingEnt{}
+			stAck2.dlRing = stAck2.dlRing[1:]
+		}
+		stAck2.mu.Unlock()
+
+	case tDlHole:
+		if len(f.Payload) < 4 {
+			return
+		}
+		sh.smu.Lock()
+		stHole := sh.streams[f.SID]
+		sh.smu.Unlock()
+		if stHole == nil {
+			return
+		}
+		// Replay off the session reader: a large ring burst must not block
+		// every other stream sharing this session.
+		go a.dlReplay(stHole, binary.BigEndian.Uint32(f.Payload))
 	}
 }
 
@@ -1315,32 +1425,17 @@ func (a *serverApp) serveBackend(sh *sSession, st *sStream, bc net.Conn, target,
 	a.logf("backend connected %s (%s)", target, via)
 	go a.pumpUp(st, sh)
 
-	// pump backend -> client (downlink flows through the owner session)
+	// pump backend -> client (downlink flows through the owner session, or
+	// across every fan lane once v0.16 downlink fan-out is active)
 	// v0.11.4: writer credits the stream's downlink window once a frame has
 	// actually reached the socket, so the pump below stops reading the backend
 	// when ~1MB is already in flight. Without this a LAN-speed backend (fsrv,
 	// CDN) floods a 200ms WAN TCP with tens of MB (loQ 16MB + kernel), causing
 	// bufferbloat, loss, RTO backoff freezes (15s) and write-timeout kills.
-	sh.sess.onData = func(f Frame) {
-		sh.smu.Lock()
-		t := sh.streams[f.SID]
-		sh.smu.Unlock()
-		if t == nil {
-			return
-		}
-		t.mu.Lock()
-		t.dlPending -= int64(len(f.Payload))
-		if t.dlPending < 0 {
-			t.dlPending = 0
-		}
-		t.mu.Unlock()
-		select {
-		case t.dlWake <- struct{}{}:
-		default:
-		}
-	}
+	sh.sess.onData = dlWindowCredit(sh)
 	buf := make([]byte, maxPayload)
 	total := 0
+	fanDecided := false
 	var rerr error
 	for {
 		bc.SetReadDeadline(noDeadline())
@@ -1358,6 +1453,31 @@ func (a *serverApp) serveBackend(sh *sSession, st *sStream, bc net.Conn, target,
 			payload := make([]byte, n)
 			copy(payload, buf[:n])
 			st.mu.Lock()
+			// v0.16: once this stream has carried enough downlink bytes, propose
+			// fanning it out across the client's other sessions (once per stream;
+			// a client that never announced spread, or does not ack, stays single
+			// lane forever).
+			if !fanDecided && st.dlFanState == 0 && !st.closed && int64(total) >= int64(a.dlfanMin()) {
+				fanDecided = true
+				a.planDlFanLocked(sh, st)
+			}
+			if st.dlFanState == 1 && !st.closed {
+				ch := st.dlAckCh
+				for st.dlFanState == 1 && !st.closed {
+					st.mu.Unlock()
+					select {
+					case <-ch: // client attached the lanes and acked
+					case <-st.dlWake: // unrelated credit: keep waiting
+					case <-sh.sess.done:
+					case <-time.After(dlFanAckTO):
+					}
+					st.mu.Lock()
+				}
+				if st.dlFanState == 1 {
+					st.dlFanState = 3
+					logInfo("server", "dl fan sid=%d not acknowledged within %v -> single lane", st.sid, dlFanAckTO)
+				}
+			}
 			for !st.closed && st.dlPending+int64(len(payload)) > downWindowBytes {
 				st.mu.Unlock()
 				select {
@@ -1370,12 +1490,36 @@ func (a *serverApp) serveBackend(sh *sSession, st *sStream, bc net.Conn, target,
 			if open {
 				st.dlPending += int64(len(payload))
 			}
+			fanning := open && st.dlFanState == 2
+			var tag []byte
+			var lanes []*sSession
+			rr := 0
+			if fanning {
+				tag = make([]byte, 4)
+				binary.BigEndian.PutUint32(tag, st.dlNextSeq)
+				st.dlRing = append(st.dlRing, dlRingEnt{seq: st.dlNextSeq, buf: payload})
+				st.dlRingB += len(payload)
+				st.dlNextSeq++
+				rr = st.dlRR
+				st.dlRR++
+				lanes = st.dlLanes
+				for len(st.dlRing) > dlRingMaxFrames || st.dlRingB > dlRingMaxBytes ||
+					(len(st.dlRing) > 0 && st.dlRing[0].seq <= st.dlDelivered) {
+					st.dlRingB -= len(st.dlRing[0].buf)
+					st.dlRing[0] = dlRingEnt{}
+					st.dlRing = st.dlRing[1:]
+				}
+			}
 			st.mu.Unlock()
 			if !open {
 				rerr = fmt.Errorf("stream gone")
 				break
 			}
-			sh.sess.sendData(Frame{Typ: tData, SID: st.sid, Payload: payload})
+			if fanning {
+				a.dlSendTagged(st, lanes, rr, tag, payload)
+			} else {
+				sh.sess.sendData(Frame{Typ: tData, SID: st.sid, Payload: payload})
+			}
 		}
 		if err != nil {
 			rerr = err
@@ -1401,7 +1545,19 @@ func (a *serverApp) serveBackend(sh *sSession, st *sStream, bc net.Conn, target,
 		binary.BigEndian.PutUint32(p[4:], finalDelivered)
 		sh.sess.sendCtrl(Frame{Typ: tAck, SID: st.sid, Payload: p})
 	}
-	sh.sess.sendOrdered(Frame{Typ: tClose, SID: st.sid})
+	closeF := Frame{Typ: tClose, SID: st.sid}
+	st.mu.Lock()
+	if st.dlFanState == 2 {
+		// finSeq convention (same as the client's upload half-close): the seq
+		// value AFTER the last tagged frame. The client delivers every buffered
+		// lane frame below it and only then closes the local socket, so a slow
+		// lane can never truncate the tail.
+		p := make([]byte, 4)
+		binary.BigEndian.PutUint32(p, st.dlNextSeq)
+		closeF.Payload = p
+	}
+	st.mu.Unlock()
+	sh.sess.sendOrdered(closeF)
 	if (rerr != nil && !errors.Is(rerr, io.EOF)) || total == 0 {
 		logWarn("server", "backend no response sid=%d target=%s bytes=%d reason=%v", st.sid, target, total, rerr)
 	} else {
@@ -1550,6 +1706,202 @@ func (a *serverApp) detach(sh *sSession, st *sStream) {
 	a.stmMu.Unlock()
 	if empty {
 		a.closeStream(st, false)
+	}
+	// v0.16: a fanned DOWNLINK lane died. Frames still queued inside its TCP
+	// are gone; replay everything past the client-confirmed prefix over the
+	// surviving lanes (the client dedupes by seq, so duplicates are free).
+	st.mu.Lock()
+	fan := st.dlFanState == 2 && !st.closed
+	from := st.dlDelivered + 1
+	st.mu.Unlock()
+	if fan {
+		go a.dlReplay(st, from)
+	}
+}
+
+// dlfanMin is the downlink byte threshold a stream must pass before it may
+// fan out (v0.16).
+func (a *serverApp) dlfanMin() int {
+	if a.cfg.dlfanMinBytes > 0 {
+		return a.cfg.dlfanMinBytes
+	}
+	return dlFanMinDefault
+}
+
+// dlWindowCredit is the per-stream downlink window callback: once a DATA
+// frame reaches the socket, credit it so the backend pump may read more.
+// Installed on the owner session AND on every fan lane; the closure resolves
+// the stream by sid, so one shape serves all sessions.
+func dlWindowCredit(sh *sSession) func(Frame) {
+	return func(f Frame) {
+		sh.smu.Lock()
+		t := sh.streams[f.SID]
+		sh.smu.Unlock()
+		if t == nil {
+			return
+		}
+		t.mu.Lock()
+		t.dlPending -= int64(len(f.Payload))
+		if t.dlPending < 0 {
+			t.dlPending = 0
+		}
+		t.mu.Unlock()
+		select {
+		case t.dlWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// planDlFanLocked proposes a downlink fan-out for st (caller holds st.mu).
+// Budget: the client's announced spread (tCaps) minus the owner lane it
+// already has. Candidates are the client's other live sessions for the same
+// uuid+device, least loaded first. The proposal rides the owner lane's
+// ordered queue, so it precedes any tagged frame the client sees there.
+func (a *serverApp) planDlFanLocked(sh *sSession, st *sStream) {
+	spread := int(sh.capsSpread.Load())
+	if a.cfg.dlfanOff || spread < 2 || st.grpKey != "" {
+		st.dlFanState = 3
+		return
+	}
+	if spread > maxSlots {
+		spread = maxSlots
+	}
+	var cands []*sSession
+	a.mu.Lock()
+	for _, sh2 := range a.conns {
+		if sh2 == sh || sh2.uuid != st.uuid || sh2.hasDevice != st.hasDevice {
+			continue
+		}
+		if sh2.hasDevice && sh2.deviceID != st.deviceID {
+			continue
+		}
+		if sh2.sess == nil {
+			continue
+		}
+		select {
+		case <-sh2.sess.done:
+			continue
+		default:
+		}
+		cands = append(cands, sh2)
+	}
+	a.mu.Unlock()
+	if len(cands) == 0 {
+		st.dlFanState = 3
+		return
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		cands[i].smu.Lock()
+		li := len(cands[i].streams)
+		cands[i].smu.Unlock()
+		cands[j].smu.Lock()
+		lj := len(cands[j].streams)
+		cands[j].smu.Unlock()
+		return li < lj
+	})
+	want := spread - 1 // the owner already carries the stream
+	if want > len(cands) {
+		want = len(cands)
+	}
+	lanes := make([]*sSession, 0, want+1)
+	lanes = append(lanes, sh)
+	lanes = append(lanes, cands[:want]...)
+	st.dlLanes = lanes
+	st.dlFanState = 1
+	st.dlAckCh = make(chan struct{})
+	st.dlNextSeq = 1
+	st.dlRR = 0
+	st.dlRing = nil
+	st.dlRingB = 0
+	st.dlDelivered = 0
+	p := make([]byte, 1+want)
+	p[0] = byte(want)
+	for i, l := range lanes[1:] {
+		p[1+i] = l.slot
+	}
+	sh.sess.sendOrdered(Frame{Typ: tDlFan, SID: st.sid, Payload: p})
+	a.logf("dl fan propose sid=%d lanes=%d slots=%v", st.sid, len(lanes), p[1:])
+}
+
+// dlSendTagged writes one seq-tagged frame to a live fan lane, rotating from
+// rr. If every lane is down the frame simply stays in the replay ring: the
+// client's hole report (or the next lane-death replay) re-sends it.
+func (a *serverApp) dlSendTagged(st *sStream, lanes []*sSession, rr int, tag, payload []byte) {
+	if len(lanes) == 0 {
+		return
+	}
+	full := make([]byte, 0, len(tag)+len(payload))
+	full = append(full, tag...)
+	full = append(full, payload...)
+	for i := range lanes {
+		l := lanes[(rr+i)%len(lanes)]
+		if l == nil || l.sess == nil {
+			continue
+		}
+		select {
+		case <-l.sess.done:
+			continue
+		default:
+		}
+		l.sess.sendData(Frame{Typ: tDataS, SID: st.sid, Payload: full})
+		return
+	}
+}
+
+// dlReplay re-sends ring frames with seq >= from over the live fan lanes
+// (triggered by a client tDlHole report or a server-side lane death).
+func (a *serverApp) dlReplay(st *sStream, from uint32) {
+	st.mu.Lock()
+	if st.dlFanState != 2 || st.closed {
+		st.mu.Unlock()
+		return
+	}
+	var ents []dlRingEnt
+	for _, e := range st.dlRing {
+		if e.seq >= from {
+			ents = append(ents, e)
+		}
+	}
+	lanes := st.dlLanes
+	rr := st.dlRR
+	st.mu.Unlock()
+	if len(ents) == 0 {
+		return
+	}
+	n := 0
+	for _, e := range ents {
+		tag := make([]byte, 4)
+		binary.BigEndian.PutUint32(tag, e.seq)
+		full := make([]byte, 0, 4+len(e.buf))
+		full = append(full, tag...)
+		full = append(full, e.buf...)
+		sent := false
+		for i := range lanes {
+			l := lanes[(rr+i)%len(lanes)]
+			if l == nil || l.sess == nil {
+				continue
+			}
+			select {
+			case <-l.sess.done:
+				continue
+			default:
+			}
+			l.sess.sendData(Frame{Typ: tDataS, SID: st.sid, Payload: full})
+			rr++
+			sent = true
+			n++
+			break
+		}
+		if !sent {
+			break // every lane is down; a later hole report retries
+		}
+	}
+	st.mu.Lock()
+	st.dlRR = rr
+	st.mu.Unlock()
+	if n > 0 {
+		a.logf("dl replay sid=%d from=%d frames=%d", st.sid, from, n)
 	}
 }
 

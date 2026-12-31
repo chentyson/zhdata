@@ -32,11 +32,13 @@ type appConfig struct {
 	Dlconns     *int            `json:"dlconns"`
 	Slotbase    *int            `json:"slotbase"`
 	Pprof       string          `json:"pprof"`
-	Admin       string          `json:"admin"`       // server: admin API listen addr (e.g. 127.0.0.1:6070); empty = off
-	AdminToken  string          `json:"admin_token"` // server: optional Bearer token for admin /v1/* routes
-	QueryHost   string          `json:"query_host"`  // server: reserved account-query hostname (default query.zhdata); empty = off
-	QueryURL    string          `json:"query_url"`   // server: account source URL for the query handler, %s = uuid; empty = off
-	LogLevel    string          `json:"loglevel"`    // error|warning|info|debug (default info; verbose=true == debug)
+	Admin       string          `json:"admin"`           // server: admin API listen addr (e.g. 127.0.0.1:6070); empty = off
+	AdminToken  string          `json:"admin_token"`     // server: optional Bearer token for admin /v1/* routes
+	QueryHost   string          `json:"query_host"`      // server: reserved account-query hostname (default query.zhdata); empty = off
+	QueryURL    string          `json:"query_url"`       // server: account source URL for the query handler, %s = uuid; empty = off
+	Dlfan       *bool           `json:"dlfan"`           // server: v0.16 downlink fan-out (nil = on)
+	DlfanMin    *int            `json:"dlfan_min_bytes"` // server: v0.16 fan-out threshold in downlink bytes
+	LogLevel    string          `json:"loglevel"`        // error|warning|info|debug (default info; verbose=true == debug)
 }
 
 // ServerCSV renders the "server" field into the canonical comma-separated
@@ -91,6 +93,8 @@ type coreParams struct {
 	adminToken  string
 	queryHost   string
 	queryURL    string
+	dlfan       bool
+	dlfanMin    int
 	loglevel    string
 	maxClients  int
 	maxSessions int
@@ -141,6 +145,12 @@ func resolveParams(fl coreParams, set map[string]bool, cfg *appConfig) (corePara
 	pick("admin-token", &out.adminToken, cfg.AdminToken)
 	pick("query-host", &out.queryHost, cfg.QueryHost)
 	pick("query-url", &out.queryURL, cfg.QueryURL)
+	if !set["dlfan"] && cfg.Dlfan != nil {
+		out.dlfan = *cfg.Dlfan
+	}
+	if !set["dlfan-min-bytes"] && cfg.DlfanMin != nil {
+		out.dlfanMin = *cfg.DlfanMin
+	}
 	pick("loglevel", &out.loglevel, cfg.LogLevel)
 	pickInt("max-clients", &out.maxClients, cfg.MaxClients)
 	pickInt("max-sessions", &out.maxSessions, cfg.MaxSessions)

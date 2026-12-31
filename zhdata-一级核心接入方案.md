@@ -455,7 +455,7 @@ listen      本地 SOCKS/Mixed 监听地址
 server      zhdata 服务器地址，可多个，逗号分隔
 uuid        用户 uuid
 conns       并行 session 数量
-spread      单个大流可 fan out 的 lane 数
+spread      单个大流可 fan out 的 lane 数（v0.15.10+ 上传/下载双向生效：下载侧服务端自动把大流拆到多 lane 并行、客户端按序重组）
 dlconns     download-only pool 数量
 migrate     stalled lane 迁移开关
 slotbase    多实例 slot 起始编号

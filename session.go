@@ -267,9 +267,10 @@ func (s *session) writer() {
 				time.Since(t0).Round(time.Millisecond), f.Typ, f.SID, len(f.Payload), err))
 			return
 		}
-		if f.Typ == tData && s.onData != nil {
+		if (f.Typ == tData || f.Typ == tDataS) && s.onData != nil {
 			// Server sets this to credit per-stream downlink window once a
-			// frame is actually handed to the socket.
+			// frame is actually handed to the socket. tDataS (v0.16 fan
+			// lane) credits the same window.
 			s.onData(f)
 		}
 	}

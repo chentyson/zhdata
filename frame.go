@@ -25,6 +25,26 @@ const (
 	tOpenAck = 0x08 // server->client: backend dial succeeded
 	tAck     = 0x09 // server->client: this session delivered N upload frames (pull credit)
 
+	// v0.16 downlink fan-out: a single bulk DOWNLOAD is spread across the
+	// client's sessions exactly like a bulk upload already is. The client
+	// reports its fan budget (tCaps) on every session; when one stream's
+	// downlink passes the server's min-bytes threshold the server proposes
+	// lanes (tDlFan), the client attaches them and acks (tDlFanAck); from
+	// then every DATA frame for that sid carries a 4-byte sequence prefix
+	// (tDataS) and may arrive on ANY attached lane, so the client reorders
+	// before delivering to the app socket. Progress flows back via tDlAck
+	// (lets the server prune its replay ring); a lane that dies leaves a
+	// hole the client reports with tDlHole so the server replays over the
+	// surviving lanes. Old peers simply never see/send these types: an old
+	// server ignores tCaps and never fans, an old client's server never
+	// proposes lanes.
+	tCaps     = 0x0A // client->server: fan budget, payload = conns(2B BE)|spread(2B BE); SID unused
+	tDlFan    = 0x0B // server->client: propose downlink fan-out, payload = nLanes(1B)|slot bytes
+	tDlFanAck = 0x0C // client->server: lanes attached, tagged downlink may start
+	tDataS    = 0x0D // server->client: seq-tagged DATA, payload = seq(4B BE)|bytes; reorder at the client
+	tDlAck    = 0x0E // client->server: delivery progress, payload = last in-order seq delivered (4B BE)
+	tDlHole   = 0x0F // client->server: replay request, payload = first missing seq (4B BE)
+
 	// zhv5 bucket upload: a bulk HTTP request body is split into byte-range
 	// "buckets", each carried by an independent member stream attached to the
 	// leader stream (which owns the backend connection). A stalled or reset
@@ -42,10 +62,10 @@ const (
 	handshakeLen = 48     // 16B salt + 32B encrypted handshake block
 	magic        = "zhv7" // v0.15: per-process device_id in the handshake (zhv6/zhv5/zhv4 clients are still accepted by the server)
 
-	deviceIDLen       = 16
-	handDevOff        = 5  // offset inside the encrypted 32B block: magic(4)+slot(1)
-	handNonceOff      = 21 // deviceID(16) + nonce(11)
-	handNonceLen      = 11
+	deviceIDLen  = 16
+	handDevOff   = 5  // offset inside the encrypted 32B block: magic(4)+slot(1)
+	handNonceOff = 21 // deviceID(16) + nonce(11)
+	handNonceLen = 11
 
 	authRespLen       = 32
 	authMagicOK       = "zhok"

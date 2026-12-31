@@ -33,8 +33,8 @@ type clientConfig struct {
 
 	// Mobile/embedder knobs (see ClientOptions / ClientConfig). All zero for
 	// the desktop CLI, which keeps the historical behaviour exactly.
-	sockbuf        int                                      // per-direction SO_RCVBUF/SO_SNDBUF per session; <=0 = DefaultSocketBuffer (16 MB)
-	idleRecycleSec int                                      // idle-session re-dial age; 0 = the 25s/10s desktop defaults, <0 = never recycle (mobile: no per-flow ISP shaper to defend against)
+	sockbuf        int                                                      // per-direction SO_RCVBUF/SO_SNDBUF per session; <=0 = DefaultSocketBuffer (16 MB)
+	idleRecycleSec int                                                      // idle-session re-dial age; 0 = the 25s/10s desktop defaults, <0 = never recycle (mobile: no per-flow ISP shaper to defend against)
 	resolver       func(ctx context.Context, host string) ([]string, error) // override how the *tunnel server* hostname is resolved; nil = the built-in multi-resolver fallback
 }
 
@@ -151,6 +151,27 @@ type cStream struct {
 	laneRate map[*cConn]float64   // EWMA of delivered frames/s per lane
 	laneCnt  map[*cConn]uint32    // last arrival count used for the rate EWMA
 	laneT    map[*cConn]time.Time // last rate sample time
+
+	// v0.16 downlink fan-out: the server may spread one bulk download across
+	// extra sessions (tDlFan). From then on its DATA frames carry a seq
+	// (tDataS) and may arrive on ANY attached lane, so they are reordered
+	// here before reaching the app socket. dlLanes are attachment-only
+	// (never used for upload scheduling) but live in cn.members so a
+	// reconnect re-opens them like any other spread lane.
+	dlFan       bool
+	dlWatched   bool
+	dlNext      uint32 // next in-order downlink seq to deliver
+	dlBuf       map[uint32][]byte
+	dlBufN      int
+	dlFin       uint32   // finSeq from tClose (valid when dlFinSeen)
+	dlFinSeen   bool     // tClose received for a fanned stream
+	dlLanes     []*cConn // fan lanes beyond home
+	dlHoleSince time.Time
+	dlLastHole  time.Time
+	dlAckSent   uint32 // last delivered prefix reported via tDlAck
+	dlLastAck   time.Time
+	dlOut       [][]byte      // in-order delivery queue (appends under app.mu)
+	dlOutWake   chan struct{} // wakes dlForward when dlOut grows
 
 	rq      chan []byte // remote -> local queue
 	done    chan struct{}
@@ -902,6 +923,13 @@ func (cn *cConn) sessionLoop() {
 		a.noteSessionUp(int(cn.idx), uint64(gen))
 		estStart := time.Now()
 		cn.lastAct.Store(estStart.UnixNano())
+		// v0.16: announce this client's fan budget so the server may spread
+		// one bulk download across these sessions (tCaps; old servers ignore
+		// unknown frame types, so this is safe both ways).
+		caps := make([]byte, 4)
+		binary.BigEndian.PutUint16(caps, uint16(a.cfg.conns))
+		binary.BigEndian.PutUint16(caps[2:], uint16(a.cfg.spread))
+		sess.sendCtrl(Frame{Typ: tCaps, SID: 0, Payload: caps})
 		err = sess.run(func(f *Frame) {
 			cn.lastAct.Store(time.Now().UnixNano())
 			t0 := time.Now()
@@ -1031,22 +1059,7 @@ func (cn *cConn) dispatch(gen uint64, f *Frame) {
 		}
 	case tClose:
 		if s != nil {
-			// nil sentinel rides the same FIFO lane as DATA so we never
-			// CloseWrite the local socket before queued chunks are flushed.
-			select {
-			case s.rq <- nil:
-			case <-s.done:
-			default:
-				// Bounded wait like DATA: a slow app reader must not stall the
-				// whole session reader (peer write timeout -> session death).
-				select {
-				case s.rq <- nil:
-				case <-s.done:
-				case <-time.After(2 * time.Second):
-					a.logf("downlink close queue full sid=%d slot=%d for 2s -> fail stream", f.SID, cn.idx)
-					s.teardown()
-				}
-			}
+			s.dlClose(f)
 		}
 	case tReset:
 		if s != nil {
@@ -1071,6 +1084,339 @@ func (cn *cConn) dispatch(gen uint64, f *Frame) {
 				delivered = binary.BigEndian.Uint32(f.Payload[4:])
 			}
 			s.applyAck(cn, binary.BigEndian.Uint32(f.Payload), delivered)
+		}
+	case tDlFan:
+		if s != nil {
+			a.dlFanAttach(s, f.Payload)
+			if sess != nil {
+				sess.sendCtrl(Frame{Typ: tDlFanAck, SID: f.SID})
+			}
+		}
+	case tDataS:
+		if s != nil && len(f.Payload) >= 4 {
+			a.bytesDown.Add(int64(len(f.Payload) - 4))
+			s.dlOffer(f.Payload)
+		}
+	}
+}
+
+// ---------------- v0.16 downlink fan-out (client half) ----------------
+
+// dlFanAttach handles tDlFan: the server will tag this stream's downlink and
+// spread it over the listed slots in addition to the home session. Register
+// those sessions so their readers dispatch our sid, and (re)open them.
+func (a *clientApp) dlFanAttach(s *cStream, payload []byte) {
+	a.mu.Lock()
+	if s.dlFan || len(payload) < 1 {
+		a.mu.Unlock()
+		return
+	}
+	s.dlFan = true
+	s.dlNext = 1
+	s.dlOutWake = make(chan struct{}, 1)
+	n := int(payload[0])
+	for i := 1; i <= n && i < len(payload); i++ {
+		idx := payload[i]
+		var target *cConn
+		for _, cn := range a.conns {
+			if cn.idx == idx {
+				target = cn
+				break
+			}
+		}
+		if target == nil || target == s.home {
+			continue
+		}
+		if _, dup := target.members[s.id]; dup {
+			continue
+		}
+		s.dlLanes = append(s.dlLanes, target)
+		target.members[s.id] = s
+		target.sessMap[s.sid] = s
+		if target.sess != nil {
+			target.openStreamLocked(s)
+		}
+	}
+	watch := !s.dlWatched
+	s.dlWatched = true
+	a.mu.Unlock()
+	if watch {
+		go s.dlFanWatch()
+		go s.dlForward()
+	}
+}
+
+// dlOffer reorders one seq-tagged downlink frame (tDataS). Frames may arrive
+// on any fan lane, out of order; delivery to the app socket stays strictly in
+// seq order, and the completion sentinel only rides after the server's finSeq
+// has been reached.
+func (s *cStream) dlOffer(payload []byte) {
+	if len(payload) < 4 {
+		return
+	}
+	seq := binary.BigEndian.Uint32(payload[:4])
+	a := s.app
+	a.mu.Lock()
+	if !s.dlFan {
+		// Defensive: the server only tags after tDlFan+ack, but entering fan
+		// mode on first sight keeps reordering correct if that order is ever
+		// violated (e.g. a lane reconnecting mid-stream).
+		s.dlFan = true
+	}
+	if seq < s.dlNext {
+		a.mu.Unlock()
+		return // duplicate of an already-delivered frame
+	}
+	var deliver [][]byte
+	var complete bool
+	if seq == s.dlNext {
+		s.dlNext = seq + 1
+		deliver = append(deliver, payload[4:])
+		var drained [][]byte
+		drained, complete = s.dlDrainLocked()
+		deliver = append(deliver, drained...)
+	} else {
+		if s.dlBuf == nil {
+			s.dlBuf = map[uint32][]byte{}
+		}
+		if _, dup := s.dlBuf[seq]; !dup {
+			s.dlBuf[seq] = payload[4:]
+			s.dlBufN += len(payload) - 4
+		}
+		if s.dlHoleSince.IsZero() {
+			s.dlHoleSince = time.Now()
+		}
+		if s.dlBufN > maxReorderBytes {
+			a.mu.Unlock()
+			a.logf("dl reorder overflow sid=%d bufN=%d -> fail stream", s.sid, s.dlBufN)
+			s.teardown()
+			return
+		}
+	}
+	// Progress ack (rate-limited): lets the server prune its replay ring and
+	// anchors replays after a lane death.
+	ackNow := false
+	if s.dlNext-1 > s.dlAckSent && time.Since(s.dlLastAck) >= 250*time.Millisecond {
+		s.dlAckSent = s.dlNext - 1
+		s.dlLastAck = time.Now()
+		ackNow = true
+	}
+	home := s.home
+	s.dlQueueLocked(deliver, complete)
+	a.mu.Unlock()
+	if ackNow && home != nil && home.sess != nil {
+		p := make([]byte, 4)
+		binary.BigEndian.PutUint32(p, s.dlAckSent)
+		home.sess.sendCtrl(Frame{Typ: tDlAck, SID: s.sid, Payload: p})
+	}
+}
+
+// dlDrainLocked delivers every buffered frame that continues the in-order run
+// and reports whether the stream is now complete (fin received AND every seq
+// below it delivered). Caller holds app.mu.
+func (s *cStream) dlDrainLocked() ([][]byte, bool) {
+	var out [][]byte
+	for {
+		b, ok := s.dlBuf[s.dlNext]
+		if !ok {
+			break
+		}
+		delete(s.dlBuf, s.dlNext)
+		s.dlBufN -= len(b)
+		out = append(out, b)
+		s.dlNext++
+	}
+	if len(out) > 0 {
+		s.dlHoleSince = time.Time{}
+	}
+	if s.dlFinSeen && s.dlNext >= s.dlFin && len(s.dlBuf) == 0 {
+		s.dlFinSeen = false
+		return out, true
+	}
+	return out, false
+}
+
+// dlQueueLocked appends delivered chunks (and the completion sentinel nil) to
+// the stream's in-order delivery queue. Fan lanes are read by SEPARATE session
+// goroutines, so pushing straight to s.rq from dispatch could interleave two
+// lanes' chunks out of seq order; instead every append happens under app.mu
+// (which is also where seq ordering is decided) and dlForward drains the queue
+// to s.rq in one ordered run. Caller holds app.mu.
+func (s *cStream) dlQueueLocked(deliver [][]byte, complete bool) {
+	s.dlOut = append(s.dlOut, deliver...)
+	if complete {
+		s.dlOut = append(s.dlOut, nil)
+	}
+	if s.dlOutWake != nil {
+		select {
+		case s.dlOutWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// dlForward moves the in-order delivery queue to s.rq with the same
+// bounded-wait contract the plain tData path uses: a slow app reader must not
+// stall the session readers forever, but also must not lose queued chunks.
+func (s *cStream) dlForward() {
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-s.dlOutWake:
+		}
+		for {
+			s.app.mu.Lock()
+			if len(s.dlOut) == 0 {
+				s.app.mu.Unlock()
+				break
+			}
+			q := s.dlOut
+			s.dlOut = nil
+			s.app.mu.Unlock()
+			for _, b := range q {
+				if b == nil {
+					// completion sentinel: pumpDown closes the local write side
+					select {
+					case s.rq <- nil:
+					case <-s.done:
+						return
+					default:
+						select {
+						case s.rq <- nil:
+						case <-s.done:
+							return
+						case <-time.After(2 * time.Second):
+							s.teardown()
+							return
+						}
+					}
+					continue
+				}
+				select {
+				case s.rq <- b:
+				case <-s.done:
+					return
+				default:
+					select {
+					case s.rq <- b:
+					case <-s.done:
+						return
+					case <-time.After(2 * time.Second):
+						s.app.logf("dl fan queue full sid=%d for 2s -> fail stream", s.sid)
+						s.teardown()
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+// dlClose handles the server's tClose. In fan mode the payload carries the
+// finSeq (the value AFTER the last tagged frame); other lanes may still be
+// delivering, so completion waits until every seq below it has been offered.
+// Without fan (or payload) this keeps the legacy contract: the nil sentinel
+// rides the same FIFO lane as DATA so the local socket is never closed before
+// queued chunks are flushed.
+func (s *cStream) dlClose(f *Frame) {
+	a := s.app
+	var fin uint32
+	hasFin := len(f.Payload) >= 4
+	if hasFin {
+		fin = binary.BigEndian.Uint32(f.Payload[:4])
+	}
+	a.mu.Lock()
+	if !s.dlFan && !hasFin {
+		a.mu.Unlock()
+		select {
+		case s.rq <- nil:
+		case <-s.done:
+		default:
+			// Bounded wait like DATA: a slow app reader must not stall the
+			// whole session reader (peer write timeout -> session death).
+			select {
+			case s.rq <- nil:
+			case <-s.done:
+			case <-time.After(2 * time.Second):
+				a.logf("downlink close queue full sid=%d for 2s -> fail stream", s.sid)
+				s.teardown()
+			}
+		}
+		return
+	}
+	s.dlFinSeen = true
+	if hasFin {
+		s.dlFin = fin
+	} else {
+		s.dlFin = s.dlNext // fan close without payload: nothing more is coming
+	}
+	if s.dlNext == 0 {
+		s.dlNext = s.dlFin // never-fanned stream that somehow got a fin: complete at once
+	}
+	deliver, complete := s.dlDrainLocked()
+	s.dlQueueLocked(deliver, complete)
+	a.mu.Unlock()
+}
+
+// dlFanWatch recovers a fanned stream whose reorder hole outlives the lanes:
+// it asks the server to replay the missing frames, keeps the server's replay
+// ring pruned while idle, and fails the stream (so the app retries) when the
+// hole survives longer than holeTimeout.
+func (s *cStream) dlFanWatch() {
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+		}
+		s.app.mu.Lock()
+		if !s.dlFan {
+			s.app.mu.Unlock()
+			continue
+		}
+		if s.dlBufN == 0 {
+			// Idle: still report progress so the server can prune its ring.
+			idle := s.dlNext-1 > s.dlAckSent && time.Since(s.dlLastAck) >= time.Second
+			var ackSeq uint32
+			var home *cConn
+			if idle {
+				s.dlAckSent = s.dlNext - 1
+				s.dlLastAck = time.Now()
+				ackSeq = s.dlAckSent
+				home = s.home
+			}
+			s.app.mu.Unlock()
+			if idle && home != nil && home.sess != nil {
+				p := make([]byte, 4)
+				binary.BigEndian.PutUint32(p, ackSeq)
+				home.sess.sendCtrl(Frame{Typ: tDlAck, SID: s.sid, Payload: p})
+			}
+			continue
+		}
+		if s.dlHoleSince.IsZero() {
+			s.dlHoleSince = time.Now()
+		}
+		age := time.Since(s.dlHoleSince)
+		from := s.dlNext
+		needReq := age > 1500*time.Millisecond && time.Since(s.dlLastHole) > 2*time.Second
+		giveUp := age > holeTimeout
+		home := s.home
+		if needReq {
+			s.dlLastHole = time.Now()
+		}
+		s.app.mu.Unlock()
+		if giveUp {
+			s.app.logf("dl fan hole sid=%d unfilled for %v -> fail stream", s.sid, age.Round(time.Millisecond))
+			s.teardown()
+			return
+		}
+		if needReq && home != nil && home.sess != nil {
+			p := make([]byte, 4)
+			binary.BigEndian.PutUint32(p, from)
+			home.sess.sendCtrl(Frame{Typ: tDlHole, SID: s.sid, Payload: p})
 		}
 	}
 }
@@ -1114,6 +1460,14 @@ func (s *cStream) teardown() {
 		}
 		delete(s.app.streams, s.id)
 		for _, cn := range s.conns {
+			delete(cn.members, s.id)
+			for sid, st := range cn.sessMap {
+				if st == s {
+					delete(cn.sessMap, sid)
+				}
+			}
+		}
+		for _, cn := range s.dlLanes {
 			delete(cn.members, s.id)
 			for sid, st := range cn.sessMap {
 				if st == s {
